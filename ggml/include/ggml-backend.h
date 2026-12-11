@@ -353,6 +353,14 @@ extern "C" {
     // `graph_size_changed` is true if the graph size changed since the last allocation
     typedef void (*ggml_backend_sched_realloc_callback)(ggml_backend_sched_t sched, struct ggml_cgraph * graph, bool backend_ids_changed, bool graph_size_changed, void * user_data);
 
+    enum ggml_backend_sched_split_stage {
+        GGML_BACKEND_SCHED_SPLIT_BEFORE_COPY   = 0,
+        GGML_BACKEND_SCHED_SPLIT_AFTER_COPY    = 1,
+        GGML_BACKEND_SCHED_SPLIT_AFTER_COMPUTE = 2,
+    };
+
+    typedef void (*ggml_backend_sched_split_callback)(ggml_backend_sched_t sched, ggml_backend_t backend, int split_id, int n_splits, enum ggml_backend_sched_split_stage stage, void * user_data);
+
     // Initialize a backend scheduler, backends with low index are given priority over backends with high index
     // graph_size is the initial number of graph nodes, the scheduler grows to fit larger graphs
     GGML_API ggml_backend_sched_t ggml_backend_sched_new(ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
@@ -397,6 +405,9 @@ extern "C" {
 
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
+
+    // Set a callback to be called around split copy and compute stages
+    GGML_API void                 ggml_backend_sched_set_split_callback(ggml_backend_sched_t sched, ggml_backend_sched_split_callback callback, void * user_data);
 
     //
     // Meta backend
