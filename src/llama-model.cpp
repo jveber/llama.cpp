@@ -3369,6 +3369,17 @@ uint32_t llama_model_n_layer_offload(const llama_model * model) {
     return model->hparams.n_layer_all - model->layer_reuse.size();
 }
 
+ggml_backend_dev_t llama_model_dev_layer(const llama_model * model, int32_t il) {
+    if (il < 0 || il >= (int32_t) model->hparams.n_layer_all) {
+        return nullptr;
+    }
+    return model->dev_layer(il);
+}
+
+ggml_backend_dev_t llama_model_dev_output(const llama_model * model) {
+    return model->dev_output();
+}
+
 int32_t llama_model_n_layer_nextn(const llama_model * model) {
     return model->hparams.n_layer_nextn;
 }
