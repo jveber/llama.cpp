@@ -121,6 +121,9 @@ struct llama_context {
 
     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
 
+    void set_sched_split_callback(ggml_backend_sched_split_callback callback, void * user_data);
+    ggml_backend_t get_backend_for_dev(ggml_backend_dev_t dev) const;
+
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
@@ -448,6 +451,9 @@ private:
 
     ggml_abort_callback abort_callback      = nullptr;
     void *              abort_callback_data = nullptr;
+
+    ggml_backend_sched_split_callback cb_split           = nullptr;
+    void *                            cb_split_user_data = nullptr;
 
     std::vector<std::pair<ggml_backend_t, ggml_backend_set_n_threads_t>> set_n_threads_fns;
 

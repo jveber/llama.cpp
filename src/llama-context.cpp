@@ -782,6 +782,7 @@ void llama_context::sched_new(const sched_params & params) {
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+    ggml_backend_sched_set_split_callback(sched.get(), cb_split, cb_split_user_data);
 
     sched_params_cur = params;
 }
@@ -1425,6 +1426,19 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
             }
         }
     }
+}
+
+void llama_context::set_sched_split_callback(ggml_backend_sched_split_callback callback, void * user_data) {
+    this->cb_split           = callback;
+    this->cb_split_user_data = user_data;
+
+    if (sched) {
+        ggml_backend_sched_set_split_callback(sched.get(), this->cb_split, this->cb_split_user_data);
+    }
+}
+
+ggml_backend_t llama_context::get_backend_for_dev(ggml_backend_dev_t dev) const {
+    return backend_from_dev(dev);
 }
 
 void llama_context::set_embeddings(bool value) {
@@ -4728,6 +4742,14 @@ int32_t llama_n_threads_batch(llama_context * ctx) {
 
 void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void * data), void * abort_callback_data) {
     ctx->set_abort_callback(abort_callback, abort_callback_data);
+}
+
+void llama_set_sched_split_callback(llama_context * ctx, ggml_backend_sched_split_callback callback, void * user_data) {
+    ctx->set_sched_split_callback(callback, user_data);
+}
+
+ggml_backend_t llama_get_backend_for_dev(const llama_context * ctx, ggml_backend_dev_t dev) {
+    return ctx->get_backend_for_dev(dev);
 }
 
 void llama_set_embeddings(llama_context * ctx, bool embeddings) {

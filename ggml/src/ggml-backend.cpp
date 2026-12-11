@@ -1256,6 +1256,9 @@ struct ggml_backend_sched {
     ggml_backend_sched_realloc_callback callback_realloc;
     void * callback_realloc_user_data;
 
+    ggml_backend_sched_split_callback callback_split;
+    void * callback_split_user_data;
+
     char * context_buffer;
     size_t context_buffer_size;
 
@@ -2361,6 +2364,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
 
+        if (sched->callback_split) {
+            sched->callback_split(sched, split_backend, split_id, sched->n_splits, GGML_BACKEND_SCHED_SPLIT_BEFORE_COPY, sched->callback_split_user_data);
+        }
+
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
@@ -2392,6 +2399,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
                 ggml_backend_sched_copy_input(sched, split, input_id);
             }
+        }
+
+        if (sched->callback_split) {
+            sched->callback_split(sched, split_backend, split_id, sched->n_splits, GGML_BACKEND_SCHED_SPLIT_AFTER_COPY, sched->callback_split_user_data);
         }
 
         if (!sched->callback_eval) {
@@ -2436,6 +2447,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // record the event of this split
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+        }
+
+        if (sched->callback_split) {
+            sched->callback_split(sched, split_backend, split_id, sched->n_splits, GGML_BACKEND_SCHED_SPLIT_AFTER_COMPUTE, sched->callback_split_user_data);
         }
 
         prev_backend_id = split_backend_id;
@@ -2715,6 +2730,12 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
     GGML_ASSERT(sched);
     sched->callback_realloc = callback;
     sched->callback_realloc_user_data = user_data;
+}
+
+void ggml_backend_sched_set_split_callback(ggml_backend_sched_t sched, ggml_backend_sched_split_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_split = callback;
+    sched->callback_split_user_data = user_data;
 }
 
 int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {

@@ -607,6 +607,10 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
 
+    // Get the device assigned to a model layer or the output layer (NULL if out of range)
+    LLAMA_API ggml_backend_dev_t llama_model_dev_layer (const struct llama_model * model, int32_t il);
+    LLAMA_API ggml_backend_dev_t llama_model_dev_output(const struct llama_model * model);
+
     // Get the model's RoPE frequency scaling factor
     LLAMA_API float llama_model_rope_freq_scale_train(const struct llama_model * model);
 
@@ -1137,6 +1141,12 @@ extern "C" {
 
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
+
+    // Set a callback invoked around backend scheduler split copy and compute stages
+    LLAMA_API void llama_set_sched_split_callback(struct llama_context * ctx, ggml_backend_sched_split_callback callback, void * user_data);
+
+    // Get the context backend instance bound to a given device, or NULL if not present
+    LLAMA_API ggml_backend_t llama_get_backend_for_dev(const struct llama_context * ctx, ggml_backend_dev_t dev);
 
     // Wait until all computations are finished
     // This is automatically done when using one of the functions below to obtain the computation results
