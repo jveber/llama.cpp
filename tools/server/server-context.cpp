@@ -11,6 +11,7 @@
 #include "server-realtime.h"
 #include "server-schema.h"
 #include "server-slot-sched.h"
+#include "server-pp-coordinator.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -321,6 +322,7 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
+    bool pp_predrafted  = false;
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -386,24 +388,7 @@ struct server_slot {
 
         const int64_t t_start = ggml_time_us();
 
-        const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
-        const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
-
-        const size_t cur_size = cur_size_tgt + cur_size_dft;
-
-        SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
-                (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
-
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
-        if (cur == nullptr) {
-            return false;
-        }
-
-        const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
-        const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
-        if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
-            SLT_ERR(*this, "%s", "failed to save complete prompt state\n");
-            prompt_cache.states.pop_back();
+        if (!prompt_cache.save(prompt, ctx_tgt, ctx_dft, id)) {
             return false;
         }
 
@@ -471,6 +456,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        pp_predrafted  = false;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -485,11 +471,11 @@ struct server_slot {
         n_tokens_donor = 0;
         n_tokens_split = -1;
 
-        if (can_speculate()) {
-            spec_draft.clear();
-            spec_i_batch.clear();
-            spec_ckpt.clear();
-        }
+        spec_draft.clear();
+        spec_draft_q.clear();
+        spec_i_batch.clear();
+        spec_ckpt.clear();
+        spec_prompt.clear();
         generated_tokens.clear();
         generated_token_probs.clear();
         json_schema = json();
@@ -739,6 +725,11 @@ struct server_slot {
             // mtmd_helper always re-eval the whole prompt
             if (task->type == SERVER_TASK_TYPE_TTS) {
                 prompt_clear();
+            }
+
+            // trim any uncommitted draft positions on cancel/release
+            if (ctx_dft != nullptr) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), id, prompt.tokens.pos_next(), -1);
             }
 
             callback_on_reset(*this);
@@ -1156,10 +1147,17 @@ public:
     }
 
     server_metrics get_metrics() const {
+        if (pp_active) {
+            return pp_aggregate_metrics(false);
+        }
         return metrics;
     }
 
     void reset_metrics_bucket() {
+        if (pp_active) {
+            pp_aggregate_metrics(true);
+            return;
+        }
         metrics.reset_bucket();
     }
 
@@ -1171,6 +1169,135 @@ private:
 
     // note: keep these alive - they determine the lifetime of the model, context, etc.
     common_init_result_ptr llama_init;
+
+    // ping-pong primary ownership (shared read-only models + 2 independent worker contexts)
+    bool pp_active = false;
+    llama_model_ptr pp_model_tgt_owned;
+    llama_model_ptr pp_model_dft_owned;
+    std::unique_ptr<server_pp_coordinator> pp_coord;
+    std::array<std::unique_ptr<server_context_impl>, SERVER_PP_NUM_WORKERS> pp_workers;
+    std::array<server_pp_thread, SERVER_PP_NUM_WORKERS> pp_worker_threads;
+    std::mutex pp_router_mtx;
+    std::array<bool, SERVER_PP_NUM_WORKERS> pp_worker_dispatched = { false, false };
+
+    // ping-pong worker state (threadpools must outlive ctx_tgt / ctx_dft)
+    bool pp_is_worker = false;
+    int  pp_worker_id = -1;
+    bool pp_has_dflash = false;
+    int32_t pp_prefill_chunk = 256;
+    common_threadpools pp_tp_tgt;
+    common_threadpools pp_tp_dft;
+    llama_context_ptr  pp_ctx_tgt_owned;
+    llama_context_ptr  pp_ctx_dft_owned;
+    int                pp_dft_stage_idx = -1; // -1: none/CPU, 0: Stage0, 1: Stage1
+    ggml_backend_t     pp_dft_stage0_be = nullptr;
+    ggml_backend_t     pp_dft_stage1_be = nullptr;
+    bool               pp_pending_stage0_inject = false;
+    int64_t            pp_last_step_end_us = 0;
+    int64_t            pp_step_inject_us   = 0;
+    int64_t            pp_step_seq_rm_us   = 0;
+    int64_t            pp_step_draft_us    = 0;
+    int64_t            pp_step_n_draft     = 0;
+    int64_t            pp_step_n_acc       = 0;
+    server_pp_hook_state pp_hook;
+    server_response *     pp_queue_results_ext = nullptr;
+    server_prompt_cache * pp_prompt_cache_ext  = nullptr;
+    std::function<void(int)> pp_on_idle;
+
+    struct pp_worker_snapshot {
+        mutable std::mutex mtx;
+        bool               busy        = false;
+        int64_t            t_last_used = -1;
+        int64_t            t_last_json = 0;
+        server_prompt      prompt_copy;
+        json               slot_json;
+        server_metrics     metrics_copy;
+        std::string        active_cmpl_id;
+    };
+    pp_worker_snapshot pp_snap;
+
+    server_response & res_queue() {
+        return pp_queue_results_ext ? *pp_queue_results_ext : queue_results;
+    }
+
+    server_prompt_cache * get_prompt_cache() const {
+        return pp_prompt_cache_ext ? pp_prompt_cache_ext : prompt_cache.get();
+    }
+
+    int pp_display_slot_id(int internal_id) const {
+        return pp_is_worker ? pp_worker_id : internal_id;
+    }
+
+    void pp_publish_snapshot(bool force_json = true) {
+        if (!pp_is_worker || slots.empty()) {
+            return;
+        }
+        const auto & slot = slots[0];
+        const int64_t now = ggml_time_us();
+        const bool update_json = force_json || !slot.is_processing() || (now - pp_snap.t_last_json >= 100000);
+
+        json sj;
+        if (update_json) {
+            sj = slot.to_json(slots_debug == 0);
+            sj["id"] = pp_worker_id;
+        }
+
+        std::lock_guard<std::mutex> lk(pp_snap.mtx);
+        pp_snap.busy           = slot.is_processing();
+        pp_snap.t_last_used    = slot.t_last_used;
+        if (update_json) {
+            pp_snap.slot_json   = std::move(sj);
+            pp_snap.t_last_json = now;
+        }
+        pp_snap.metrics_copy   = metrics;
+        pp_snap.active_cmpl_id = (slot.is_processing() && slot.task) ? slot.task->params.oaicompat_cmpl_id : "";
+        if (!slot.is_processing()) {
+            pp_snap.prompt_copy = slot.prompt.clone();
+        }
+    }
+
+    void pp_notify_idle() {
+        pp_publish_snapshot();
+        if (pp_on_idle) {
+            pp_on_idle(pp_worker_id);
+        }
+    }
+
+    server_metrics pp_aggregate_metrics(bool reset_buckets) const {
+        server_metrics agg;
+        agg.t_start = metrics.t_start;
+        for (int i = 0; i < SERVER_PP_NUM_WORKERS; ++i) {
+            if (!pp_workers[i]) {
+                continue;
+            }
+            server_metrics wm;
+            {
+                std::lock_guard<std::mutex> lk(pp_workers[i]->pp_snap.mtx);
+                wm = pp_workers[i]->pp_snap.metrics_copy;
+                if (reset_buckets) {
+                    pp_workers[i]->pp_snap.metrics_copy.reset_bucket();
+                }
+            }
+            agg.prompt.add(wm.prompt.count, wm.prompt.steps, wm.prompt.time);
+            agg.predict.add(wm.predict.count, wm.predict.steps, wm.predict.time);
+            agg.prompt_bucket.add(wm.prompt_bucket.count, wm.prompt_bucket.steps, wm.prompt_bucket.time);
+            agg.predict_bucket.add(wm.predict_bucket.count, wm.predict_bucket.steps, wm.predict_bucket.time);
+            agg.n_prompt_cached     += wm.n_prompt_cached;
+            agg.n_tokens_max         = std::max(agg.n_tokens_max, wm.n_tokens_max);
+            agg.n_decode            += wm.n_decode;
+            agg.n_busy_slots        += wm.n_busy_slots;
+            agg.n_draft_tokens      += wm.n_draft_tokens;
+            agg.n_draft_accepted    += wm.n_draft_accepted;
+            agg.n_draft_verif_steps += wm.n_draft_verif_steps;
+            if (agg.n_accepted_per_pos.size() < wm.n_accepted_per_pos.size()) {
+                agg.n_accepted_per_pos.resize(wm.n_accepted_per_pos.size(), 0);
+            }
+            for (size_t j = 0; j < wm.n_accepted_per_pos.size(); ++j) {
+                agg.n_accepted_per_pos[j] += wm.n_accepted_per_pos[j];
+            }
+        }
+        return agg;
+    }
 
     llama_context * ctx_tgt = nullptr;
 
@@ -1254,6 +1381,48 @@ private:
     }
 
     void destroy() {
+        if (pp_active) {
+            for (int i = 0; i < SERVER_PP_NUM_WORKERS; ++i) {
+                if (pp_workers[i]) {
+                    pp_workers[i]->queue_tasks.terminate();
+                }
+            }
+            for (int i = 0; i < SERVER_PP_NUM_WORKERS; ++i) {
+                pp_worker_threads[i].join();
+            }
+            for (int i = 0; i < SERVER_PP_NUM_WORKERS; ++i) {
+                pp_workers[i].reset();
+            }
+            pp_coord.reset();
+            prompt_cache.reset();
+            pp_model_dft_owned.reset();
+            pp_model_tgt_owned.reset();
+            ctx_tgt   = nullptr;
+            model_tgt = nullptr;
+            ctx_dft   = nullptr;
+            model_dft = nullptr;
+            pp_active = false;
+            return;
+        }
+
+        if (pp_is_worker) {
+            spec.reset();
+            if (ctx_dft) {
+                llama_detach_threadpool(ctx_dft);
+                ctx_dft = nullptr;
+            }
+            pp_ctx_dft_owned.reset();
+            if (ctx_tgt) {
+                llama_set_sched_split_callback(ctx_tgt, nullptr, nullptr);
+                llama_detach_threadpool(ctx_tgt);
+                ctx_tgt = nullptr;
+            }
+            pp_ctx_tgt_owned.reset();
+            model_dft = nullptr;
+            model_tgt = nullptr;
+            return;
+        }
+
         flush_prompt_cache();
 
         spec.reset();
@@ -1321,9 +1490,579 @@ private:
         return true;
     }
 
+    bool init_pp_worker(
+            int worker_id,
+            const common_params & worker_params,
+            llama_model * shared_model_tgt,
+            llama_model * shared_model_dft,
+            server_pp_coordinator * coord,
+            server_prompt_cache * shared_prompt_cache,
+            server_response * shared_queue_results,
+            std::function<void(int)> on_idle_cb) {
+        pp_is_worker         = true;
+        pp_worker_id         = worker_id;
+        pp_prefill_chunk     = worker_params.pp_prefill_chunk;
+        pp_hook.worker_id    = worker_id;
+        pp_hook.coord        = coord;
+        pp_prompt_cache_ext  = shared_prompt_cache;
+        pp_queue_results_ext = shared_queue_results;
+        pp_on_idle           = std::move(on_idle_cb);
+
+        params_base = worker_params;
+        const auto output_limits = server_output_limits(params_base);
+        params_base.n_outputs_max         = output_limits.total;
+        params_base.n_outputs_max_per_seq = output_limits.per_seq;
+
+        model_tgt = shared_model_tgt;
+        vocab     = llama_model_get_vocab(model_tgt);
+        add_bos_token = llama_vocab_get_add_bos(vocab);
+
+        try {
+            decision.init(model_tgt);
+        } catch (const std::exception & e) {
+            SRV_ERR("worker %d: failed to init decision model: %s\n", worker_id, e.what());
+            return false;
+        }
+
+        auto cparams = common_context_params_to_llama(params_base);
+        cparams.n_seq_max = 1;
+
+        pp_ctx_tgt_owned.reset(llama_init_from_model(model_tgt, cparams));
+        ctx_tgt = pp_ctx_tgt_owned.get();
+        if (ctx_tgt == nullptr) {
+            SRV_ERR("worker %d: failed to create target context\n", worker_id);
+            return false;
+        }
+        pp_tp_tgt.init(ctx_tgt, params_base);
+
+        n_ctx = llama_n_ctx(ctx_tgt);
+
+        const bool has_draft = params_base.speculative.has_dft();
+        const bool spec_mtp  = std::find(params_base.speculative.types.begin(),
+                                         params_base.speculative.types.end(),
+                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
+        const bool has_spec  = has_draft || spec_mtp;
+
+        pp_has_dflash = std::any_of(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                [](common_speculative_type t) {
+                    return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+                           t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                           t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+                           t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+                });
+
+        if (has_spec) {
+            common_params params_dft = common_base_params_to_speculative(params_base);
+            params_dft.n_parallel                = 1;
+            params_dft.kv_unified                = false;
+            params_dft.cpuparams.n_threads       = 1;
+            params_dft.cpuparams.poll            = 0;
+            params_dft.cpuparams_batch.n_threads = 1;
+            params_dft.cpuparams_batch.poll      = 0;
+
+            auto cparams_dft = common_context_params_to_llama(params_dft);
+            if (spec_mtp) {
+                cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            }
+            cparams_dft.n_seq_max = 1;
+            cparams_dft.n_ctx     = llama_n_ctx(ctx_tgt);
+            cparams_dft.n_rs_seq  = 0;
+            cparams_dft.ctx_other = ctx_tgt;
+
+            llama_model * dft_model = shared_model_dft ? shared_model_dft : model_tgt;
+            pp_ctx_dft_owned.reset(llama_init_from_model(dft_model, cparams_dft));
+            ctx_dft   = pp_ctx_dft_owned.get();
+            model_dft = shared_model_dft;
+            if (ctx_dft == nullptr) {
+                SRV_ERR("worker %d: failed to create draft context\n", worker_id);
+                return false;
+            }
+            pp_tp_dft.init(ctx_dft, params_dft);
+
+            params_base.speculative.draft.ctx_tgt = ctx_tgt;
+            params_base.speculative.draft.ctx_dft = ctx_dft;
+
+            pp_dft_stage_idx = -1;
+            pp_dft_stage0_be = nullptr;
+            pp_dft_stage1_be = nullptr;
+            if (coord) {
+                ggml_backend_dev_t dev_dft = llama_model_dev_output(dft_model);
+                if (dev_dft && dev_dft == coord->get_dev_stage0()) {
+                    pp_dft_stage_idx = 0;
+                    pp_dft_stage0_be = llama_get_backend_for_dev(ctx_dft, coord->get_dev_stage0());
+                } else if (coord->get_dev_stage1()) {
+                    pp_dft_stage_idx = 1;
+                    pp_dft_stage1_be = llama_get_backend_for_dev(ctx_dft, coord->get_dev_stage1());
+                }
+                SRV_INF("pp-pingpong worker %d: ctx_dft bound to Stage%d (%s)\n",
+                        worker_id, pp_dft_stage_idx,
+                        dev_dft ? ggml_backend_dev_name(dev_dft) : "null");
+            }
+        }
+
+        if (!llama_memory_can_shift(llama_get_memory(ctx_tgt))) {
+            params_base.ctx_shift     = false;
+            params_base.n_cache_reuse = 0;
+        }
+        if (llama_model_n_swa(model_tgt) == 0) {
+            params_base.swa_full = false;
+        }
+        n_swa       = params_base.swa_full ? 0 : llama_model_n_swa(model_tgt);
+        n_swa_reuse = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt) ? 0 : n_swa;
+
+        slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
+
+        ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
+        if (ctx_dft) {
+            ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+        }
+
+        slots.clear();
+        slots.emplace_back();
+
+        if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+            try {
+                spec.reset(common_speculative_init(params_base.speculative, 1));
+            } catch (const std::exception & e) {
+                SRV_ERR("worker %d: failed to initialize speculative decoding: %s\n", worker_id, e.what());
+                if (params_base.speculative.has_synth()) {
+                    return false;
+                }
+            }
+        }
+        if (!spec && ctx_dft) {
+            llama_detach_threadpool(ctx_dft);
+            pp_ctx_dft_owned.reset();
+            ctx_dft   = nullptr;
+            model_dft = nullptr;
+            pp_dft_stage_idx = -1;
+            pp_dft_stage0_be = nullptr;
+            pp_dft_stage1_be = nullptr;
+        }
+
+        {
+            server_slot & slot = slots[0];
+            slot.id      = 0;
+            slot.ctx_tgt = ctx_tgt;
+            slot.ctx_dft = ctx_dft;
+            slot.mem.init(ctx_tgt, ctx_dft);
+            slot.spec    = spec.get();
+            slot.n_ctx   = n_ctx_slot();
+            slot.mctx    = nullptr;
+            slot.prompt.tokens.has_mtmd = false;
+
+            slot.callback_on_release = [this](int /*id_slot*/) {
+                pp_notify_idle();
+            };
+
+            slot.callback_on_reset = [this](const server_slot & s) {
+                if (s.stats.n_gen > 0) {
+                    metrics_on_prediction(s);
+                }
+            };
+
+            slot.reset();
+        }
+
+        {
+            const char * LLAMA_TRACE = getenv("LLAMA_TRACE");
+            trace = LLAMA_TRACE ? atoi(LLAMA_TRACE) : 0;
+            const char * LLAMA_SERVER_SLOTS_DEBUG = getenv("LLAMA_SERVER_SLOTS_DEBUG");
+            slots_debug = LLAMA_SERVER_SLOTS_DEBUG ? atoi(LLAMA_SERVER_SLOTS_DEBUG) : 0;
+            const char * LLAMA_SERVER_SLOTS_N_DIFF = getenv("LLAMA_SERVER_SLOTS_N_DIFF");
+            slots_n_diff = LLAMA_SERVER_SLOTS_N_DIFF ? atoi(LLAMA_SERVER_SLOTS_N_DIFF) : 0;
+        }
+
+        {
+            const int32_t n_batch = llama_n_batch(ctx_tgt);
+            const int32_t n_embd  = llama_model_n_embd_inp(model_tgt);
+            batch.init(ctx_tgt, std::max(n_batch, 1), n_embd);
+        }
+
+        // install split callback after all init/reserve passes; no-op outside server_pp_step_guard
+        llama_set_sched_split_callback(ctx_tgt, server_pp_sched_split_cb, &pp_hook);
+
+        queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
+            return process_single_task(std::move(task), is_yielding);
+        });
+        queue_tasks.on_update_slots([this]() {
+            update_slots();
+        });
+
+        metrics.init();
+        pp_publish_snapshot();
+
+        SRV_INF("pp-pingpong worker %d initialized: n_ctx = %d, n_ubatch = %d, prefill_chunk = %d\n",
+                worker_id, n_ctx, llama_n_ubatch(ctx_tgt), pp_prefill_chunk);
+        return true;
+    }
+
+    bool process_pp_router_task(server_task && task, bool /*is_yielding*/) {
+        switch (task.type) {
+            case SERVER_TASK_TYPE_COMPLETION:
+            case SERVER_TASK_TYPE_INFILL:
+            case SERVER_TASK_TYPE_EMBEDDING:
+            case SERVER_TASK_TYPE_RERANK:
+            case SERVER_TASK_TYPE_DECISION:
+                {
+                    if (task.need_sampling() && !decision.can_generate()) {
+                        send_error(task, "This model is a decision model without text generation, use /v1/systemone", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+                    if (task.is_parent()) {
+                        send_error(task, "n > 1 parallel completions per request is not supported in --pp-pingpong mode", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+                    if (task.cli) {
+                        if (!tokenize_cli_input(task)) {
+                            break;
+                        }
+                    }
+
+                    std::unique_lock<std::mutex> rlk(pp_router_mtx);
+
+                    std::array<server_prompt, SERVER_PP_NUM_WORKERS> prompts_copy;
+                    std::vector<server_slot_info> infos;
+                    infos.reserve(SERVER_PP_NUM_WORKERS);
+
+                    for (int i = 0; i < SERVER_PP_NUM_WORKERS; ++i) {
+                        bool busy = pp_worker_dispatched[i];
+                        int64_t t_last = -1;
+                        {
+                            std::lock_guard<std::mutex> slk(pp_workers[i]->pp_snap.mtx);
+                            busy = busy || pp_workers[i]->pp_snap.busy;
+                            t_last = pp_workers[i]->pp_snap.t_last_used;
+                            if (!busy) {
+                                prompts_copy[i] = pp_workers[i]->pp_snap.prompt_copy.clone();
+                            }
+                        }
+                        infos.push_back({ i, nullptr, busy, t_last, &prompts_copy[i], pp_workers[i]->n_ctx });
+                    }
+
+                    const auto plan = slot_sched.select(infos, task, get_task_lora(task), prompt_cache.get());
+                    if (plan.id_slot < 0 || plan.id_slot >= SERVER_PP_NUM_WORKERS || infos[plan.id_slot].is_processing) {
+                        rlk.unlock();
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
+                    const int w_id = plan.id_slot;
+                    pp_worker_dispatched[w_id] = true;
+                    rlk.unlock();
+
+                    task.id_slot = 0;
+                    pp_workers[w_id]->queue_tasks.post(std::move(task));
+                } break;
+            case SERVER_TASK_TYPE_CANCEL:
+                {
+                    for (int i = 0; i < SERVER_PP_NUM_WORKERS; ++i) {
+                        server_task c(SERVER_TASK_TYPE_CANCEL);
+                        c.id        = pp_workers[i]->queue_tasks.get_new_id();
+                        c.id_target = task.id_target;
+                        pp_workers[i]->queue_tasks.post(std::move(c), true);
+                    }
+                } break;
+            case SERVER_TASK_TYPE_CONTROL:
+                {
+                    int target_w = -1;
+                    for (int i = 0; i < SERVER_PP_NUM_WORKERS; ++i) {
+                        std::lock_guard<std::mutex> slk(pp_workers[i]->pp_snap.mtx);
+                        if (pp_workers[i]->pp_snap.busy && pp_workers[i]->pp_snap.active_cmpl_id == task.params.control_cmpl_id) {
+                            target_w = i;
+                            break;
+                        }
+                    }
+                    if (target_w < 0) {
+                        auto res = std::make_unique<server_task_result_control>();
+                        res->id      = task.id;
+                        res->success = false;
+                        res->message = "no active completion for this id";
+                        res_queue().send(std::move(res));
+                        break;
+                    }
+                    pp_workers[target_w]->queue_tasks.post(std::move(task), true);
+                } break;
+            case SERVER_TASK_TYPE_NEXT_RESPONSE:
+                break;
+            case SERVER_TASK_TYPE_METRICS:
+                {
+                    int n_processing = 0;
+                    for (int i = 0; i < SERVER_PP_NUM_WORKERS; ++i) {
+                        std::lock_guard<std::mutex> slk(pp_workers[i]->pp_snap.mtx);
+                        if (pp_workers[i]->pp_snap.busy) {
+                            n_processing++;
+                        }
+                    }
+
+                    auto res = std::make_unique<server_task_result_metrics>();
+                    res->id                 = task.id;
+                    res->n_processing_slots = n_processing;
+                    res->n_tasks_deferred   = (int) queue_tasks.queue_tasks_deferred_size();
+                    res->metrics            = pp_aggregate_metrics(task.metrics_reset_bucket);
+                    res->pp_enabled         = true;
+                    if (pp_coord) {
+                        res->pp_telemetry = pp_coord->get_telemetry();
+                    }
+                    res_queue().send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_SLOT_GET:
+                {
+                    json slots_data = json::array();
+                    int n_idle_slots = 0;
+                    for (int i = 0; i < SERVER_PP_NUM_WORKERS; ++i) {
+                        std::lock_guard<std::mutex> slk(pp_workers[i]->pp_snap.mtx);
+                        if (!pp_workers[i]->pp_snap.busy) {
+                            n_idle_slots++;
+                        }
+                        slots_data.push_back(pp_workers[i]->pp_snap.slot_json);
+                    }
+                    auto res = std::make_unique<server_task_result_slots>();
+                    res->id           = task.id;
+                    res->slots_data   = std::move(slots_data);
+                    res->n_idle_slots = n_idle_slots;
+                    res_queue().send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_SLOT_SAVE:
+            case SERVER_TASK_TYPE_SLOT_RESTORE:
+            case SERVER_TASK_TYPE_SLOT_ERASE:
+                {
+                    const int id_slot = task.slot_action.id_slot;
+                    if (id_slot < 0 || id_slot >= SERVER_PP_NUM_WORKERS) {
+                        send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    std::unique_lock<std::mutex> rlk(pp_router_mtx);
+                    bool busy = pp_worker_dispatched[id_slot];
+                    {
+                        std::lock_guard<std::mutex> slk(pp_workers[id_slot]->pp_snap.mtx);
+                        busy = busy || pp_workers[id_slot]->pp_snap.busy;
+                    }
+                    if (busy) {
+                        rlk.unlock();
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+                    pp_worker_dispatched[id_slot] = true;
+                    rlk.unlock();
+
+                    task.slot_action.id_slot = 0;
+                    pp_workers[id_slot]->queue_tasks.post(std::move(task));
+                } break;
+            case SERVER_TASK_TYPE_GET_LORA:
+                {
+                    auto & loras = params_base.lora_adapters;
+                    auto res = std::make_unique<server_task_result_get_lora>();
+                    res->id = task.id;
+                    for (size_t i = 0; i < loras.size(); ++i) {
+                        auto & lora = loras[i];
+                        std::string alora_invocation_string = "";
+                        const uint64_t n_alora_tokens = llama_adapter_get_alora_n_invocation_tokens(lora.ptr);
+                        llama_tokens alora_invocation_tokens;
+                        if (n_alora_tokens) {
+                            const llama_token * alora_tokens = llama_adapter_get_alora_invocation_tokens(lora.ptr);
+                            for (uint64_t j = 0; j < n_alora_tokens; ++j) {
+                                alora_invocation_string += common_token_to_piece(vocab, alora_tokens[j]);
+                                alora_invocation_tokens.push_back(alora_tokens[j]);
+                            }
+                        }
+                        res->loras.push_back(server_task_result_get_lora::lora{
+                            lora,
+                            alora_invocation_string,
+                            alora_invocation_tokens,
+                        });
+                    }
+                    res_queue().send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_SET_LORA:
+                {
+                    auto new_loras = construct_lora_list(task.set_lora);
+                    params_base.lora_adapters = new_loras;
+                    for (int i = 0; i < SERVER_PP_NUM_WORKERS; ++i) {
+                        pp_workers[i]->params_base.lora_adapters = new_loras;
+                    }
+                    auto res = std::make_unique<server_task_result_apply_lora>();
+                    res->id = task.id;
+                    res_queue().send(std::move(res));
+                } break;
+            default:
+                send_error(task, "Task type not supported in --pp-pingpong mode", ERROR_TYPE_NOT_SUPPORTED);
+                break;
+        }
+        return true;
+    }
+
+    bool try_load_model_pp(common_params & params, bool & fallback_standard) {
+        fallback_standard = false;
+
+        if (params.n_parallel != SERVER_PP_NUM_WORKERS) {
+            SRV_WRN("--pp-pingpong requires -np %d (got %d); falling back to standard mode\n",
+                    SERVER_PP_NUM_WORKERS, params.n_parallel);
+            fallback_standard = true;
+            return false;
+        }
+        if (params.split_mode != LLAMA_SPLIT_MODE_LAYER) {
+            SRV_WRN("%s", "--pp-pingpong requires --split-mode layer; falling back to standard mode\n");
+            fallback_standard = true;
+            return false;
+        }
+        if (!params.mmproj.path.empty() || params.embedding) {
+            SRV_WRN("%s", "--pp-pingpong does not support multimodal or embedding mode; falling back to standard mode\n");
+            fallback_standard = true;
+            return false;
+        }
+
+        params_base = params;
+        const bool has_draft = params_base.speculative.has_dft();
+        const bool spec_mtp  = std::find(params_base.speculative.types.begin(),
+                                         params_base.speculative.types.end(),
+                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
+
+        SRV_INF("pp-pingpong: loading shared read-only model '%s'\n", params_base.model.get_name().c_str());
+
+        auto mparams = common_model_params_to_llama(params_base);
+        pp_model_tgt_owned.reset(common_model_load(params_base.model.get_paths(), mparams));
+        if (!pp_model_tgt_owned) {
+            SRV_ERR("pp-pingpong: failed to load model '%s'\n", params_base.model.path.c_str());
+            return false;
+        }
+
+        ggml_backend_dev_t dev_stage0 = llama_model_dev_layer(pp_model_tgt_owned.get(), 0);
+        ggml_backend_dev_t dev_stage1 = llama_model_dev_output(pp_model_tgt_owned.get());
+        if (!dev_stage0 || !dev_stage1 || dev_stage0 == dev_stage1 ||
+                ggml_backend_dev_type(dev_stage0) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+                ggml_backend_dev_type(dev_stage1) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            SRV_WRN("pp-pingpong: layers are not split across 2 distinct GPU devices (layer0=%s, output=%s); falling back to standard mode\n",
+                    dev_stage0 ? ggml_backend_dev_name(dev_stage0) : "null",
+                    dev_stage1 ? ggml_backend_dev_name(dev_stage1) : "null");
+            pp_model_tgt_owned.reset();
+            fallback_standard = true;
+            return false;
+        }
+
+        if (has_draft) {
+            // pin draft model to a single device (Stage1 by default) to avoid splitting across Stage0/Stage1
+            // and to keep DFlash2 target features strictly on-device when placed on Stage1
+            if (params_base.speculative.draft.devices.empty()) {
+                params_base.speculative.draft.devices = { dev_stage1, nullptr };
+            }
+            common_params params_dft = common_base_params_to_speculative(params_base);
+            auto mparams_dft = common_model_params_to_llama(params_dft);
+            SRV_INF("pp-pingpong: loading shared read-only draft model '%s'\n", params_dft.speculative.draft.mparams.path.c_str());
+            pp_model_dft_owned.reset(common_model_load(params_dft.speculative.draft.mparams.get_paths(), mparams_dft));
+            if (!pp_model_dft_owned) {
+                SRV_ERR("pp-pingpong: failed to load draft model '%s'\n", params_dft.speculative.draft.mparams.path.c_str());
+                pp_model_tgt_owned.reset();
+                return false;
+            }
+            ggml_backend_dev_t dev_dft = llama_model_dev_output(pp_model_dft_owned.get());
+            SRV_INF("pp-pingpong: draft model output device = %s\n", dev_dft ? ggml_backend_dev_name(dev_dft) : "null");
+        }
+
+        const server_pp_handoff_mode hmode = (params_base.pp_handoff == "event")
+            ? server_pp_handoff_mode::EVENT
+            : server_pp_handoff_mode::SYNC;
+
+        pp_coord = std::make_unique<server_pp_coordinator>(dev_stage0, dev_stage1, hmode);
+
+        model_tgt = pp_model_tgt_owned.get();
+        model_dft = pp_model_dft_owned.get();
+        vocab     = llama_model_get_vocab(model_tgt);
+        add_bos_token = llama_vocab_get_add_bos(vocab);
+        mtmd_cap  = mtmd_helper_get_capabilities(model_tgt, mctx);
+
+        try {
+            decision.init(model_tgt);
+        } catch (const std::exception & e) {
+            SRV_ERR("pp-pingpong: failed to init decision model: %s\n", e.what());
+            destroy();
+            return false;
+        }
+
+        common_params worker_params = params_base;
+        worker_params.n_parallel = 1;
+        worker_params.kv_unified = false;
+        if (worker_params.n_ctx > 0) {
+            worker_params.n_ctx = std::max<int32_t>(1, worker_params.n_ctx / SERVER_PP_NUM_WORKERS);
+        }
+
+        // shared thread-safe prompt cache across both workers
+        if (params_base.cache_ram_mib != 0) {
+            const int32_t limit_toks = worker_params.n_ctx > 0 ? worker_params.n_ctx * SERVER_PP_NUM_WORKERS : llama_model_n_ctx_train(model_tgt);
+            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, limit_toks);
+            SRV_INF("pp-pingpong: shared prompt cache enabled (%d MiB)\n", params_base.cache_ram_mib);
+        }
+
+        slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
+
+        for (int i = 0; i < SERVER_PP_NUM_WORKERS; ++i) {
+            pp_workers[i] = std::make_unique<server_context_impl>();
+            auto on_idle = [this](int w_id) {
+                {
+                    std::lock_guard<std::mutex> rlk(pp_router_mtx);
+                    pp_worker_dispatched[w_id] = false;
+                }
+                queue_tasks.pop_deferred_tasks(w_id);
+            };
+            if (!pp_workers[i]->init_pp_worker(
+                    i, worker_params, model_tgt, model_dft,
+                    pp_coord.get(), prompt_cache.get(), &queue_results, std::move(on_idle))) {
+                SRV_ERR("pp-pingpong: failed to initialize worker %d\n", i);
+                pp_active = true;
+                destroy();
+                return false;
+            }
+        }
+
+        ctx_tgt   = pp_workers[0]->ctx_tgt;
+        n_ctx     = llama_n_ctx(ctx_tgt) * SERVER_PP_NUM_WORKERS;
+        pp_active = true;
+
+        model_name    = server_get_model_name(params_base);
+        model_aliases = params_base.model_alias;
+        model_tags    = params_base.model_tags;
+
+        // disable idle sleep in ping-pong mode to avoid tearing down shared workers
+        params_base.sleep_idle_seconds = -1;
+        params = params_base;
+
+        SRV_INF("pp-pingpong active: Stage0=%s, Stage1=%s, handoff=%s, ctx_per_worker=%d (total=%d), prefill_chunk=%d, spec=%s\n",
+                ggml_backend_dev_name(dev_stage0),
+                ggml_backend_dev_name(dev_stage1),
+                params_base.pp_handoff.c_str(),
+                llama_n_ctx(ctx_tgt), n_ctx,
+                params_base.pp_prefill_chunk,
+                (has_draft || spec_mtp) ? common_speculative_type_name_str(params_base.speculative.types).c_str() : "off");
+
+        if (!init()) {
+            destroy();
+            return false;
+        }
+
+        // replace primary task handlers with the non-blocking ping-pong router
+        queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
+            return process_pp_router_task(std::move(task), is_yielding);
+        });
+        queue_tasks.on_update_slots([]() {});
+
+        if (callback_state) {
+            callback_state(SERVER_STATE_READY, {});
+        }
+        return true;
+    }
+
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
+        if (params.pp_pingpong && !sleeping) {
+            bool fallback = false;
+            if (try_load_model_pp(params, fallback)) {
+                return true;
+            }
+            if (!fallback) {
+                return false;
+            }
+        }
+
         load_progress_data load_progress_text  (this, "text_model");
         load_progress_data load_progress_mmproj(this, "mmproj_model");
         load_progress_data load_progress_spec  (this, "spec_model");
@@ -1469,6 +2208,22 @@ private:
             load_progress_spec.t_last_load_progress_ms = 0;  // reset so internal cbs aren't delayed
 
             {
+                const bool is_dflash = std::any_of(params_base.speculative.types.begin(),
+                                                   params_base.speculative.types.end(),
+                                                   [](common_speculative_type t) {
+                                                       return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+                                                              t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                                                              t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+                                                              t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+                                                   });
+                if (has_draft && is_dflash && params_base.speculative.draft.devices.empty()) {
+                    ggml_backend_dev_t dev_out = llama_model_dev_output(model_tgt);
+                    if (dev_out != nullptr && ggml_backend_dev_type(dev_out) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        params_base.speculative.draft.devices = { dev_out, nullptr };
+                        SRV_INF("auto-pinned draft model to target output device %s\n", ggml_backend_dev_name(dev_out));
+                    }
+                }
+
                 common_params params_dft = common_base_params_to_speculative(params_base);
 
                 // progress callback
@@ -2097,7 +2852,8 @@ private:
 
     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
     void cache_idle_slots(int32_t id_slot_keep = -1) {
-        if (!params_base.cache_idle_slots) {
+        auto * pcache = get_prompt_cache();
+        if (!params_base.cache_idle_slots || !pcache) {
             return;
         }
 
@@ -2105,9 +2861,9 @@ private:
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                if (slot.prompt_save(*prompt_cache)) {
+                if (slot.prompt_save(*pcache)) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
-                    prompt_cache->update();
+                    pcache->update();
                 }
 
                 if (params_base.kv_unified) {
@@ -2120,15 +2876,20 @@ private:
 
     // call only when the task is sure to launch on the slot
     void update_prompt_cache(server_slot & slot, const server_task & task) {
+        auto * pcache = get_prompt_cache();
+        if (!pcache) {
+            return;
+        }
+
         SRV_TRC("%s", "updating prompt cache\n");
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
+        slot.prompt_save(*pcache);
 
         const auto lora = get_task_lora(task);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        if (!slot.prompt_load(*pcache, task.tokens, lora)) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -2138,13 +2899,13 @@ private:
 
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                if (!slot.prompt_load(*pcache, task.tokens, lora)) {
                     slot.prompt_clear();
                 }
             }
         }
 
-        prompt_cache->update();
+        pcache->update();
 
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
     }
@@ -2610,7 +3371,7 @@ private:
         res->n_prompt_tokens = n_prompt_tokens;
         res->n_ctx           = n_ctx;
 
-        queue_results.send(std::move(res));
+        res_queue().send(std::move(res));
     }
 
     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
@@ -2653,7 +3414,7 @@ private:
             res->stats = slot.stats;
         }
 
-        queue_results.send(std::move(res));
+        res_queue().send(std::move(res));
     }
 
     void send_tts_result(server_slot & slot, int32_t sample_rate, const char * data, size_t data_len, bool final) {
@@ -2665,14 +3426,14 @@ private:
         res->audio.assign(data, data_len);
         res->final       = final;
 
-        queue_results.send(std::move(res));
+        res_queue().send(std::move(res));
     }
 
     void send_final_response(server_slot & slot) {
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
         res->id      = slot.task->id;
-        res->id_slot = slot.id;
+        res->id_slot = pp_display_slot_id(slot.id);
 
         res->index = slot.task->index;
 
@@ -2728,7 +3489,7 @@ private:
 
         res->generation_params = slot.task->params; // copy the parameters
 
-        queue_results.send(std::move(res));
+        res_queue().send(std::move(res));
     }
 
     void send_embedding(const server_slot & slot, const common_batch & batch) {
@@ -2773,7 +3534,7 @@ private:
 
         SLT_DBG(slot, "%s", "sending embeddings\n");
 
-        queue_results.send(std::move(res));
+        res_queue().send(std::move(res));
     }
 
     void send_decision(const server_slot & slot, const common_batch & batch, int32_t i_batch) {
@@ -2865,7 +3626,7 @@ private:
 
         SLT_DBG(slot, "%s", "sending decision result\n");
 
-        queue_results.send(std::move(res));
+        res_queue().send(std::move(res));
     }
 
     void send_rerank(const server_slot & slot, const common_batch & batch) {
@@ -2896,7 +3657,7 @@ private:
 
         SLT_DBG(slot, "sending rerank result, res.score = %f\n", res->score);
 
-        queue_results.send(std::move(res));
+        res_queue().send(std::move(res));
     }
 
     //
@@ -2956,8 +3717,9 @@ private:
         GGML_ASSERT(child_slots.size() == parent_task.child_tasks.size());
         for (auto * slot : child_slots) {
             // keep the state that the child task is about to overwrite
-            if (prompt_cache && slot->prompt_save(*prompt_cache)) {
-                prompt_cache->update();
+            auto * pcache = get_prompt_cache();
+            if (pcache && slot->prompt_save(*pcache)) {
+                pcache->update();
             }
 
             int id_child = parent_task.child_tasks[idx].id;
@@ -3274,6 +4036,8 @@ private:
 
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
+        const server_task_type task_type = task.type;
+
         // while yielding, an encode / decode is running and only reading the server state is safe
         if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
             SRV_DBG("decoding, decline task, id_task = %d\n", task.id);
@@ -3304,8 +4068,9 @@ private:
                     }
 
                     const int id_task = task.id;
+                    auto * pcache = get_prompt_cache();
 
-                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), pcache);
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 
@@ -3340,7 +4105,7 @@ private:
                     }
 
                     // the task is not deferred past this point
-                    if (plan.update_cache && prompt_cache) {
+                    if (plan.update_cache && pcache) {
                         update_prompt_cache(*slot, task);
                     }
 
@@ -3392,7 +4157,7 @@ private:
                                 (int) task.params.control_action, task.params.control_cmpl_id.c_str());
                         res->success = false;
                         res->message = "no active completion for this id";
-                        queue_results.send(std::move(res));
+                        res_queue().send(std::move(res));
                         break;
                     }
 
@@ -3401,7 +4166,7 @@ private:
                         if (!slot->task->params.sampling.reasoning_control) {
                             res->success = false;
                             res->message = "reasoning control not enabled for this completion";
-                            queue_results.send(std::move(res));
+                            res_queue().send(std::move(res));
                             break;
                         }
                         // act on the live slot mid generation, never defer
@@ -3446,7 +4211,7 @@ private:
                         res->message = "unknown control action";
                     }
 
-                    queue_results.send(std::move(res));
+                    res_queue().send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_NEXT_RESPONSE:
                 {
@@ -3476,7 +4241,7 @@ private:
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
                     }
-                    queue_results.send(std::move(res));
+                    res_queue().send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SLOT_GET:
                 {
@@ -3498,7 +4263,7 @@ private:
                     res->slots_data   = std::move(slots_data);
                     res->n_idle_slots = n_idle_slots;
 
-                    queue_results.send(std::move(res));
+                    res_queue().send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SLOT_SAVE:
                 {
@@ -3554,13 +4319,13 @@ private:
 
                     auto res = std::make_unique<server_task_result_slot_save_load>();
                     res->id       = task.id;
-                    res->id_slot  = id_slot;
+                    res->id_slot  = pp_display_slot_id(id_slot);
                     res->filename = filename;
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
                     res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
                     res->t_ms     = t_save_ms;
-                    queue_results.send(std::move(res));
+                    res_queue().send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SLOT_RESTORE:
                 {
@@ -3623,13 +4388,13 @@ private:
 
                     auto res = std::make_unique<server_task_result_slot_save_load>();
                     res->id       = task.id;
-                    res->id_slot  = id_slot;
+                    res->id_slot  = pp_display_slot_id(id_slot);
                     res->filename = filename;
                     res->is_save  = false;
                     res->n_tokens = slot->prompt.tokens.size();
                     res->n_bytes  = nread + nread_ckpt + nread_dft;
                     res->t_ms     = t_restore_ms;
-                    queue_results.send(std::move(res));
+                    res_queue().send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SLOT_ERASE:
                 {
@@ -3653,9 +4418,9 @@ private:
 
                     auto res = std::make_unique<server_task_result_slot_erase>();
                     res->id       = task.id;
-                    res->id_slot  = id_slot;
+                    res->id_slot  = pp_display_slot_id(id_slot);
                     res->n_erased = n_erased;
-                    queue_results.send(std::move(res));
+                    res_queue().send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_GET_LORA:
                 {
@@ -3681,7 +4446,7 @@ private:
                             alora_invocation_tokens,
                         });
                     }
-                    queue_results.send(std::move(res));
+                    res_queue().send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SET_LORA:
                 {
@@ -3694,8 +4459,21 @@ private:
                     params_base.lora_adapters = new_loras;
                     auto res = std::make_unique<server_task_result_apply_lora>();
                     res->id = task.id;
-                    queue_results.send(std::move(res));
+                    res_queue().send(std::move(res));
                 } break;
+        }
+
+        if (pp_is_worker && !slots.empty()) {
+            if (slots[0].is_processing()) {
+                pp_publish_snapshot(true);
+            } else if (task_type != SERVER_TASK_TYPE_NEXT_RESPONSE &&
+                       task_type != SERVER_TASK_TYPE_CONTROL &&
+                       task_type != SERVER_TASK_TYPE_METRICS &&
+                       task_type != SERVER_TASK_TYPE_SLOT_GET &&
+                       task_type != SERVER_TASK_TYPE_GET_LORA &&
+                       task_type != SERVER_TASK_TYPE_SET_LORA) {
+                pp_notify_idle();
+            }
         }
 
         return true;
@@ -3795,7 +4573,7 @@ private:
             res->oaicompat_model      = slot.task->params.oaicompat_model;
             res->oaicompat_cmpl_id    = slot.task->params.oaicompat_cmpl_id;
             res->audio_commit_drained = true;
-            queue_results.send(std::move(res));
+            res_queue().send(std::move(res));
         }
 
         if (n > 0) {
@@ -3866,6 +4644,10 @@ private:
 
                 metrics_flush_idle();
 
+                if (pp_is_worker) {
+                    pp_publish_snapshot(true);
+                }
+
                 return; // skip further processing
 
             } else {
@@ -3927,17 +4709,47 @@ private:
 
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
+        const bool pp_hold_stage1_for_draft = pp_is_worker && spec && pp_dft_stage_idx == 1;
+        const bool pp_prof = pp_is_worker && pp_hook.coord && pp_hook.coord->profile_enabled();
+
         for (int32_t off = 0; off < batch.size(); off = off_next) {
             const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            const bool is_decode_step = !batch.tokens[off].is_prompt;
+            const int64_t t_step_start = pp_prof ? ggml_time_us() : 0;
+            const int64_t host_gap_us = (pp_prof && is_decode_step && pp_last_step_end_us > 0)
+                ? (t_step_start - pp_last_step_end_us) : 0;
+
+            pp_step_inject_us = 0;
+            pp_step_seq_rm_us = 0;
+            pp_step_draft_us  = 0;
+            pp_step_n_draft   = 0;
+            pp_step_n_acc     = 0;
+            pp_pending_stage0_inject = false;
+
+            std::optional<server_pp_step_guard> pp_guard;
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 batch.render(off, n_tokens);
+
+                // activate stage coordination strictly around decode (+ speculative process)
+                if (pp_is_worker) {
+                    const server_pp_priority prio =
+                        (batch.tokens[off].is_prompt && n_tokens > 1)
+                            ? server_pp_priority::PREFILL
+                            : server_pp_priority::DECODE;
+                    pp_guard.emplace(pp_hook, prio);
+                }
+
                 bool ok = decode(n_batch, off);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
+                // keep Stage1 locked across post_decode + predraft only when ctx_dft is on Stage1
+                if (!pp_hold_stage1_for_draft) {
+                    pp_guard.reset();
+                }
 
                 if (ok) {
                     // move the head of the batch forward with the number of tokens we just processed
@@ -3946,10 +4758,12 @@ private:
                     // on successful decode, restore the original batch size
                     n_batch = llama_n_batch(ctx_tgt);
                 } else {
+                    pp_guard.reset();
                     // try again with the updated n_batch
                     continue;
                 }
             } catch (const std::exception & e) {
+                pp_guard.reset();
                 SRV_ERR("decode() failed: %s\n", e.what());
                 abort_all_slots("decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
@@ -3959,10 +4773,74 @@ private:
                 scoped_timer t(t_post_decode, n_post_decode);
                 post_decode(n_tokens, off);
             } catch (const std::exception & e) {
+                pp_guard.reset();
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
             }
+
+            if (pp_hold_stage1_for_draft) {
+                if (!slots.empty() && slots[0].is_processing() &&
+                        slots[0].state == SLOT_STATE_GENERATING &&
+                        slots[0].spec_draft.empty() &&
+                        slots[0].can_speculate() &&
+                        slots[0].get_n_draft_max() > 0) {
+                    pp_run_draft_for_slot(slots[0]);
+                    if (pp_guard && pp_dft_stage1_be) {
+                        pp_guard->set_final_stage1_backend(pp_dft_stage1_be);
+                    }
+                }
+                pp_guard.reset();
+            } else if (pp_is_worker && spec && pp_dft_stage_idx == 0) {
+                const bool need_draft = !slots.empty() && slots[0].is_processing() &&
+                        slots[0].state == SLOT_STATE_GENERATING &&
+                        slots[0].spec_draft.empty() &&
+                        slots[0].can_speculate() &&
+                        slots[0].get_n_draft_max() > 0;
+                if (pp_pending_stage0_inject || need_draft) {
+                    server_pp_step_guard g0(pp_hook, is_decode_step ? server_pp_priority::DECODE : server_pp_priority::PREFILL);
+                    g0.acquire_stage0_explicit(pp_dft_stage0_be);
+                    if (pp_pending_stage0_inject) {
+                        const int64_t t_inj = pp_prof ? ggml_time_us() : 0;
+                        const bool ok_inj = common_speculative_process(spec.get(), batch.view);
+                        if (pp_prof) {
+                            pp_step_inject_us += ggml_time_us() - t_inj;
+                        }
+                        pp_pending_stage0_inject = false;
+                        if (!ok_inj) {
+                            throw std::runtime_error("failed to process speculative batch on Stage0");
+                        }
+                        if (ctx_dft && !slots.empty() && slots[0].is_processing()) {
+                            llama_memory_seq_rm(llama_get_memory(ctx_dft), slots[0].id, slots[0].prompt.tokens.pos_next(), -1);
+                        }
+                    }
+                    if (need_draft) {
+                        pp_run_draft_for_slot(slots[0]);
+                    }
+                    g0.set_final_stage0_backend(pp_dft_stage0_be);
+                }
+            }
+
+            if (pp_prof) {
+                pp_last_step_end_us = ggml_time_us();
+                if (is_decode_step) {
+                    const auto perf = llama_perf_context(ctx_tgt);
+                    pp_hook.coord->record_step_profile(
+                            pp_worker_id,
+                            pp_step_inject_us,
+                            pp_step_seq_rm_us,
+                            pp_step_draft_us,
+                            host_gap_us,
+                            pp_step_n_draft,
+                            pp_step_n_acc,
+                            perf.n_reused,
+                            perf.n_reallocs_same + perf.n_reallocs_diff);
+                }
+            }
+        }
+
+        if (pp_is_worker) {
+            pp_publish_snapshot(false);
         }
     }
 
@@ -4054,6 +4932,93 @@ private:
                 }
             }
         });
+    }
+
+    void pp_finish_draft_checkpoints(server_slot & slot) {
+        auto & draft = slot.spec_draft;
+        auto & ckpt  = slot.spec_ckpt;
+
+        slot.stats.n_draft_tokens += draft.size();
+
+        const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+
+        if (ctx_dft) {
+            if (use_ckpt_dft) {
+                GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+            }
+
+            if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
+                GGML_ABORT("failed to remove sequence %d\n", slot.id);
+            }
+        }
+
+        if (!draft.empty()) {
+            const bool use_ckpt_tgt =
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+               (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
+
+            const bool use_ckpt_dft_rs =
+               (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
+
+            if (use_ckpt_tgt) {
+                ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+
+                SLT_DBG(slot, "created speculative checkpoint (pos_min = %d, pos_max = %d, n_tokens = %d, size = %.3f MiB, draft = %.3f MiB)\n",
+                        ckpt.pos_min, ckpt.pos_max, slot.prompt.n_tokens(),
+                        (float) ckpt.size() / 1024 / 1024,
+                        (float) ckpt.data_dft.size() / 1024 / 1024);
+            }
+
+            if (use_ckpt_dft_rs) {
+                ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            }
+        }
+    }
+
+    bool pp_run_draft_for_slot(server_slot & slot) {
+        if (!spec || !slot.can_speculate() || !slot.spec_draft.empty()) {
+            return false;
+        }
+        const int n_draft_max = slot.get_n_draft_max();
+        if (n_draft_max <= 0) {
+            return false;
+        }
+        GGML_ASSERT(slot.spec_i_batch.empty());
+
+        const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+        slot.spec_draft_q.clear();
+        slot.spec_ckpt.update_pos(
+                slot.prompt.n_tokens(),
+                llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
+                llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
+        if (use_ckpt_dft) {
+            slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
+        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+        const bool spec_reject = slot.use_spec_rejection();
+
+        common_speculative_get_draft_params(spec.get(), slot.id) = {
+            /* .drafting = */ true,
+            /* .n_max    = */ n_draft_max,
+            /* .pos0     = */ slot.prompt.tokens.pos_next(),
+            /* .id_last  = */ slot.sampled,
+            /* .prompt   = */ &slot.spec_prompt,
+            /* .result   = */ &slot.spec_draft,
+            /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
+            /* .temp     = */ slot.task->params.sampling.temp,
+            /* .seed     = */ slot.task->params.sampling.seed,
+        };
+
+        const bool pp_prof = pp_hook.coord && pp_hook.coord->profile_enabled();
+        const int64_t t_dft = pp_prof ? ggml_time_us() : 0;
+        common_speculative_draft(spec.get());
+        if (pp_prof) {
+            pp_step_draft_us += ggml_time_us() - t_dft;
+        }
+
+        pp_finish_draft_checkpoints(slot);
+        slot.pp_predrafted = true;
+        return true;
     }
 
     void pre_decode() {
@@ -4183,7 +5148,11 @@ private:
                     GGML_ASSERT(slot.can_speculate());
 
                     // stale candidates: a replay never reads them, a new draft refills them
-                    slot.spec_draft_q.clear();
+                    if (slot.pp_predrafted) {
+                        slot.pp_predrafted = false;
+                    } else {
+                        slot.spec_draft_q.clear();
+                    }
 
                     if (!slot.spec_draft.empty()) {
                         // we have a previous (partial) draft to reuse
@@ -4226,9 +5195,29 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
-            queue_tasks.yield_to_queue([&]() {
-                common_speculative_draft(spec.get());
-            });
+            if (pp_is_worker) {
+                const bool pp_prof = pp_hook.coord && pp_hook.coord->profile_enabled();
+                const int64_t t_dft = pp_prof ? ggml_time_us() : 0;
+                if (pp_dft_stage_idx == 1) {
+                    server_pp_step_guard guard(pp_hook, server_pp_priority::DECODE);
+                    guard.acquire_stage1_explicit(pp_dft_stage1_be);
+                    common_speculative_draft(spec.get());
+                } else if (pp_dft_stage_idx == 0) {
+                    server_pp_step_guard guard(pp_hook, server_pp_priority::DECODE);
+                    guard.acquire_stage0_explicit(pp_dft_stage0_be);
+                    common_speculative_draft(spec.get());
+                } else {
+                    // CPU-only drafters (e.g. ngram-*) need no GPU stage lock
+                    common_speculative_draft(spec.get());
+                }
+                if (pp_prof) {
+                    pp_step_draft_us += ggml_time_us() - t_dft;
+                }
+            } else {
+                queue_tasks.yield_to_queue([&]() {
+                    common_speculative_draft(spec.get());
+                });
+            }
         }
 
         // make checkpoints if needed
@@ -4784,8 +5773,12 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    const int32_t n_batch_prompt = (pp_is_worker && pp_prefill_chunk > 0)
+                        ? std::min(n_batch, pp_prefill_chunk)
+                        : n_batch;
+
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_prompt) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -5095,12 +6088,19 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
-        queue_tasks.yield_to_queue([&]() {
+        if (pp_is_worker) {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
-        });
+        } else {
+            queue_tasks.yield_to_queue([&]() {
+                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                if (ret == 0 && has_output) {
+                    llama_synchronize(ctx_tgt);
+                }
+            });
+        }
 
         if (ret != 0) {
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
@@ -5171,16 +6171,43 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
-            bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
-            });
+            bool run_spec_process = true;
+            if (pp_is_worker && pp_has_dflash && !slots.empty() && slots[0].is_processing() &&
+                slots[0].state == SLOT_STATE_PROCESSING_PROMPT) {
+                const int32_t remaining = slots[0].task->n_tokens() - slots[0].prompt.n_tokens();
+                if (remaining > SERVER_PP_DFLASH_SLIDING_WIN) {
+                    run_spec_process = false;
+                }
+            }
+            if (run_spec_process) {
+                if (pp_is_worker && pp_dft_stage_idx == 0) {
+                    // defer Stage0 draft injection until after Stage1 is released to preserve acyclic lock order
+                    pp_pending_stage0_inject = true;
+                } else {
+                    bool ok = true;
+                    if (pp_is_worker) {
+                        const bool pp_prof = pp_hook.coord && pp_hook.coord->profile_enabled();
+                        const int64_t t_inj = pp_prof ? ggml_time_us() : 0;
+                        ok = common_speculative_process(spec.get(), batch.view);
+                        if (pp_prof) {
+                            pp_step_inject_us += ggml_time_us() - t_inj;
+                        }
+                        if (pp_hook.active_guard && pp_dft_stage1_be) {
+                            pp_hook.active_guard->set_final_stage1_backend(pp_dft_stage1_be);
+                        }
+                    } else {
+                        queue_tasks.yield_to_queue([&]() {
+                            ok = common_speculative_process(spec.get(), batch.view);
+                        });
+                    }
 
-            if (!ok) {
-                SRV_ERR("%s", "failed to process speculative batch\n");
+                    if (!ok) {
+                        SRV_ERR("%s", "failed to process speculative batch\n");
 
-                // TODO: handle error
-                throw std::runtime_error("failed to process speculative batch");
+                        // TODO: handle error
+                        throw std::runtime_error("failed to process speculative batch");
+                    }
+                }
             }
         }
 
@@ -5433,6 +6460,10 @@ private:
             // update how many tokens out of those tested were accepted
             slot.stats.n_draft_accepted += n_accepted;
             slot.stats.n_draft_verif_steps += 1;
+            if (pp_is_worker) {
+                pp_step_n_draft += n_draft;
+                pp_step_n_acc   += n_accepted;
+            }
 
             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
             if (n_accepted_per_pos.empty()) {
@@ -5449,7 +6480,14 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            {
+                const bool pp_prof = pp_is_worker && pp_hook.coord && pp_hook.coord->profile_enabled();
+                const int64_t t_srm = pp_prof ? ggml_time_us() : 0;
+                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+                if (pp_prof) {
+                    pp_step_seq_rm_us += ggml_time_us() - t_srm;
+                }
+            }
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
@@ -5620,10 +6658,35 @@ bool server_context::load_model(common_params & params) {
 
 void server_context::start_loop() {
     auto & params = impl->params_base;
+    if (impl->pp_active) {
+        for (int i = 0; i < SERVER_PP_NUM_WORKERS; ++i) {
+            auto * w = impl->pp_workers[i].get();
+            impl->pp_worker_threads[i].start([w]() {
+                w->queue_tasks.start_loop(-1);
+            });
+        }
+        impl->queue_tasks.start_loop(-1);
+        for (int i = 0; i < SERVER_PP_NUM_WORKERS; ++i) {
+            if (impl->pp_workers[i]) {
+                impl->pp_workers[i]->queue_tasks.terminate();
+            }
+        }
+        for (int i = 0; i < SERVER_PP_NUM_WORKERS; ++i) {
+            impl->pp_worker_threads[i].join();
+        }
+        return;
+    }
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
 }
 
 void server_context::terminate() {
+    if (impl->pp_active) {
+        for (int i = 0; i < SERVER_PP_NUM_WORKERS; ++i) {
+            if (impl->pp_workers[i]) {
+                impl->pp_workers[i]->queue_tasks.terminate();
+            }
+        }
+    }
     impl->queue_tasks.terminate();
     impl->queue_results.terminate();
 }

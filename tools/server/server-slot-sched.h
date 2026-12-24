@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -175,6 +176,7 @@ struct server_prompt_cache {
     }
 
     std::list<server_prompt_cache_state> states;
+    mutable std::mutex mtx;
 
     // optional, the states that are dropped from the RAM are saved there
     std::unique_ptr<server_prompt_cache_disk> disk;
@@ -190,6 +192,9 @@ struct server_prompt_cache {
     size_t n_tokens() const;
 
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+
+    // thread-safe save: extracts GPU state outside the cache lock and commits atomically
+    bool save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
@@ -212,6 +217,11 @@ private:
     void save_to_disk(const server_prompt_cache_state & state);
 
     void pop_oldest();
+
+    size_t size_unlocked() const;
+    size_t n_tokens_unlocked() const;
+    void   update_unlocked();
+    std::list<server_prompt_cache_state>::const_iterator find_better_unlocked(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const;
 };
 
 // what the scheduler needs to know about a slot

@@ -925,6 +925,21 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
 
     auto it = cuda_graphs.find(first_node_ptr);
     if (it == cuda_graphs.end()) {
+        // bound multi-shape graph cache size per CUDA context
+        if (cuda_graphs.size() >= 24) {
+            auto it_old = cuda_graphs.end();
+            for (auto cand = cuda_graphs.begin(); cand != cuda_graphs.end(); ++cand) {
+                if (cand->first == first_node_ptr) {
+                    continue;
+                }
+                if (it_old == cuda_graphs.end() || cand->second->last_used_time < it_old->second->last_used_time) {
+                    it_old = cand;
+                }
+            }
+            if (it_old != cuda_graphs.end()) {
+                cuda_graphs.erase(it_old);
+            }
+        }
         it = cuda_graphs.emplace(first_node_ptr, std::make_unique<ggml_cuda_graph>()).first;
     }
     it->second->last_used_time = time_now;
@@ -2506,7 +2521,31 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 }
 
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    // key graphs by first node plus topology/shape fingerprint so inject/draft/verify shapes coexist
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    const ggml_tensor * first = cgraph->nodes[0];
+    const ggml_tensor * last  = cgraph->nodes[cgraph->n_nodes - 1];
+    mix((uint64_t) (uintptr_t) first);
+    mix((uint64_t) cgraph->n_nodes);
+    mix((uint64_t) first->op);
+    mix((uint64_t) first->ne[0]);
+    mix((uint64_t) first->ne[1]);
+    mix((uint64_t) first->ne[2]);
+    mix((uint64_t) last->op);
+    mix((uint64_t) last->ne[0]);
+    mix((uint64_t) last->ne[1]);
+    mix((uint64_t) last->ne[2]);
+    if (cgraph->n_nodes > 2) {
+        const ggml_tensor * mid = cgraph->nodes[cgraph->n_nodes / 2];
+        mix((uint64_t) mid->op);
+        mix((uint64_t) mid->ne[0]);
+        mix((uint64_t) mid->ne[1]);
+    }
+    return reinterpret_cast<const void *>((uintptr_t) h);
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {

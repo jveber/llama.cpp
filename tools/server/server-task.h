@@ -10,6 +10,7 @@
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
+#include "server-pp-coordinator.h"
 #include "mtmd-helper.h"
 
 
@@ -632,6 +633,9 @@ struct server_task_result_metrics : server_task_result {
 
     // all zeros when the disk prompt cache is disabled
     server_prompt_cache_disk_stats cache_disk;
+
+    bool                pp_enabled = false;
+    server_pp_telemetry pp_telemetry;
 
     virtual json to_json() override;
 
