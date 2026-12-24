@@ -604,6 +604,9 @@ struct common_params {
     bool multiline_input   = false; // reverse the usage of `\`
     bool simple_io         = false; // improves compatibility with subprocesses and limited consoles
     bool cont_batching     = true;  // insert new sequences for decoding on-the-fly
+    bool pp_pingpong       = false; // 2-stream antiphase pipeline parallelism (1F1B ping-pong, -sm layer -np 2)
+    std::string pp_handoff = "sync"; // stage handoff mode: sync or event
+    int32_t pp_prefill_chunk = 256; // max prompt tokens per prefill chunk in ping-pong mode
     bool no_perf           = false; // disable performance metrics
     bool show_timings      = true;  // show timing information on CLI
     bool ctx_shift         = false; // context shift on infinite text generation
