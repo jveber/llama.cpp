@@ -1803,6 +1803,23 @@ std::string server_task_result_metrics::to_metrics() {
                << "llamacpp:prompt_cache_disk_skips_total{reason=\"min_tokens\"} " << cache_disk.n_skips_min_tokens << "\n"
                << "llamacpp:prompt_cache_disk_skips_total{reason=\"quota\"} "      << cache_disk.n_skips_quota      << "\n";
 
+    if (pp_enabled) {
+        const std::vector<metric_item> pp_counters = {
+            { "pp_stage0_hold_ms_total",  "Ping-pong Stage0 total hold time in milliseconds", pp_telemetry.stage0_hold_ms_total },
+            { "pp_stage0_wait_ms_total",  "Ping-pong Stage0 total wait time in milliseconds", pp_telemetry.stage0_wait_ms_total },
+            { "pp_stage1_hold_ms_total",  "Ping-pong Stage1 total hold time in milliseconds", pp_telemetry.stage1_hold_ms_total },
+            { "pp_stage1_wait_ms_total",  "Ping-pong Stage1 total wait time in milliseconds", pp_telemetry.stage1_wait_ms_total },
+            { "pp_stage0_steps_total",    "Ping-pong Stage0 total acquired steps",            (double) pp_telemetry.stage0_steps },
+            { "pp_stage1_steps_total",    "Ping-pong Stage1 total acquired steps",            (double) pp_telemetry.stage1_steps },
+            { "pp_prefill_preempt_total", "Ping-pong prefill chunks preempted by decode",     (double) pp_telemetry.prefill_preempt_count },
+        };
+        const std::vector<metric_item> pp_gauges = {
+            { "pp_boundary_copy_us_avg",  "Ping-pong Stage0->Stage1 boundary transfer average microseconds", pp_telemetry.boundary_copy_us_avg },
+        };
+        add_items("counter", pp_counters);
+        add_items("gauge",   pp_gauges);
+    }
+
     // labeled counter: one time series per draft position
     if (!metrics.n_accepted_per_pos.empty()) {
         prometheus << "# HELP llamacpp:spec_decode_num_accepted_tokens_per_pos_total"

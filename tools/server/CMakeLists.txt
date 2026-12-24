@@ -29,6 +29,8 @@ add_library(${TARGET} STATIC
     server-schema.h
     server-slot-sched.cpp
     server-slot-sched.h
+    server-pp-coordinator.cpp
+    server-pp-coordinator.h
 )
 
 if (BUILD_SHARED_LIBS)
@@ -78,3 +80,7 @@ install(TARGETS ${TARGET} RUNTIME)
 
 target_link_libraries(${TARGET} PRIVATE llama-server-impl)
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
+
+if (MSVC)
+    target_link_options(${TARGET} PRIVATE /STACK:8388608)
+endif()
