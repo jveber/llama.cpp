@@ -1180,6 +1180,7 @@ private:
     bool pp_active = false;
     llama_model_ptr pp_model_tgt_owned;
     llama_model_ptr pp_model_dft_owned;
+    std::vector<llama_adapter_lora_ptr> pp_loras_owned;
     std::unique_ptr<server_pp_coordinator> pp_coord;
     std::array<std::unique_ptr<server_context_impl>, SERVER_PP_NUM_WORKERS> pp_workers;
     std::array<server_pp_thread, SERVER_PP_NUM_WORKERS> pp_worker_threads;
@@ -1401,6 +1402,7 @@ private:
             }
             pp_coord.reset();
             prompt_cache.reset();
+            pp_loras_owned.clear();
             pp_model_dft_owned.reset();
             pp_model_tgt_owned.reset();
             ctx_tgt   = nullptr;
@@ -1541,6 +1543,22 @@ private:
         }
         pp_tp_tgt.init(ctx_tgt, params_base);
 
+        // pre-apply and reserve LoRA graphs before worker threads and split callbacks start
+        const bool pp_apply_lora_init = !params_base.lora_adapters.empty() && !params_base.lora_init_without_apply;
+        if (pp_apply_lora_init) {
+            common_set_adapter_lora(ctx_tgt, params_base.lora_adapters);
+            llama_token tok = llama_vocab_bos(vocab);
+            if (tok == LLAMA_TOKEN_NULL) {
+                tok = 0;
+            }
+            if (llama_decode(ctx_tgt, llama_batch_get_one(&tok, 1)) < 0) {
+                SRV_ERR("worker %d: failed to reserve LoRA graph at startup\n", worker_id);
+                return false;
+            }
+            llama_synchronize(ctx_tgt);
+            llama_memory_clear(llama_get_memory(ctx_tgt), true);
+        }
+
         n_ctx = llama_n_ctx(ctx_tgt);
 
         const bool has_draft = params_base.speculative.has_dft();
@@ -1668,6 +1686,10 @@ private:
             };
 
             slot.reset();
+            if (pp_apply_lora_init) {
+                slot.lora        = params_base.lora_adapters;
+                slot.prompt.lora = params_base.lora_adapters;
+            }
         }
 
         {
@@ -1862,7 +1884,7 @@ private:
                     for (size_t i = 0; i < loras.size(); ++i) {
                         auto & lora = loras[i];
                         std::string alora_invocation_string = "";
-                        const uint64_t n_alora_tokens = llama_adapter_get_alora_n_invocation_tokens(lora.ptr);
+                        const uint64_t n_alora_tokens = lora.ptr ? llama_adapter_get_alora_n_invocation_tokens(lora.ptr) : 0;
                         llama_tokens alora_invocation_tokens;
                         if (n_alora_tokens) {
                             const llama_token * alora_tokens = llama_adapter_get_alora_invocation_tokens(lora.ptr);
@@ -1962,6 +1984,27 @@ private:
             }
             ggml_backend_dev_t dev_dft = llama_model_dev_output(pp_model_dft_owned.get());
             SRV_INF("pp-pingpong: draft model output device = %s\n", dev_dft ? ggml_backend_dev_name(dev_dft) : "null");
+        }
+
+        // load shared read-only LoRA adapters once against the shared target model
+        for (auto & la : params_base.lora_adapters) {
+            llama_adapter_lora_ptr lora(llama_adapter_lora_init(pp_model_tgt_owned.get(), la.path.c_str()));
+            if (lora == nullptr) {
+                SRV_ERR("pp-pingpong: failed to load lora adapter '%s'\n", la.path.c_str());
+                pp_loras_owned.clear();
+                pp_model_dft_owned.reset();
+                pp_model_tgt_owned.reset();
+                return false;
+            }
+            char buf[1024];
+            la.ptr = lora.get();
+            if (llama_adapter_meta_val_str(la.ptr, "adapter.lora.task_name", buf, sizeof(buf)) >= 0) {
+                la.task_name = buf;
+            }
+            if (llama_adapter_meta_val_str(la.ptr, "adapter.lora.prompt_prefix", buf, sizeof(buf)) >= 0) {
+                la.prompt_prefix = buf;
+            }
+            pp_loras_owned.emplace_back(std::move(lora));
         }
 
         const server_pp_handoff_mode hmode = (params_base.pp_handoff == "event")
@@ -4482,7 +4525,7 @@ private:
                     for (size_t i = 0; i < loras.size(); ++i) {
                         auto & lora = loras[i];
                         std::string alora_invocation_string = "";
-                        const uint64_t n_alora_tokens = llama_adapter_get_alora_n_invocation_tokens(lora.ptr);
+                        const uint64_t n_alora_tokens = lora.ptr ? llama_adapter_get_alora_n_invocation_tokens(lora.ptr) : 0;
                         llama_tokens alora_invocation_tokens;
                         if (n_alora_tokens) {
                             const llama_token * alora_tokens = llama_adapter_get_alora_invocation_tokens(lora.ptr);
