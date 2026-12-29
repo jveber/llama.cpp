@@ -1829,6 +1829,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED_PREEMPT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--pp-pingpong"},
+        {"--no-pp-pingpong"},
+        "enable 2-stream antiphase pipeline parallelism across 2 GPUs in layer split mode (requires -np 2 -sm layer, default: disabled)",
+        [](common_params & params, bool value) {
+            params.pp_pingpong = value;
+        }
+    ).set_env("LLAMA_ARG_PP_PINGPONG").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--pp-handoff"}, "{sync,event}",
+        string_format("stage handoff mode for --pp-pingpong (default: %s)", params.pp_handoff.c_str()),
+        [](common_params & params, const std::string & value) {
+            if (value != "sync" && value != "event") {
+                throw std::invalid_argument("invalid value for --pp-handoff: expected 'sync' or 'event'");
+            }
+            params.pp_handoff = value;
+        }
+    ).set_env("LLAMA_ARG_PP_HANDOFF").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--pp-prefill-chunk"}, "N",
+        string_format("max prompt tokens per prefill chunk in --pp-pingpong mode (default: %d)", params.pp_prefill_chunk),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("invalid value for --pp-prefill-chunk: must be >= 1");
+            }
+            params.pp_prefill_chunk = value;
+        }
+    ).set_env("LLAMA_ARG_PP_PREFILL_CHUNK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--context-shift"},
         {"--no-context-shift"},
         string_format("whether to use context shift on infinite text generation (default: %s)", params.ctx_shift ? "enabled" : "disabled"),
@@ -3113,11 +3141,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "note: use comma-separated values",
         [](common_params & params, const std::string & value) {
             for (const auto & item : parse_csv_row(value)) {
-                auto parts = string_split<std::string>(item, ':');
-                if (parts.size() != 2) {
+                const size_t pos = item.rfind(':');
+                if (pos == std::string::npos || pos == 0 || pos + 1 >= item.size()) {
                     throw std::invalid_argument("lora-scaled format: FNAME:SCALE");
                 }
-                params.lora_adapters.push_back({ parts[0], std::stof(parts[1]), "", "", nullptr });
+                params.lora_adapters.push_back({ item.substr(0, pos), std::stof(item.substr(pos + 1)), "", "", nullptr });
             }
         }
         // we define this arg on both COMMON and EXPORT_LORA, so when showing help message of export-lora, it will be categorized as "example-specific" arg
